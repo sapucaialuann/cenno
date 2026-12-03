@@ -2,7 +2,9 @@
 
 Formerly newMotion. Website: [cennoapp.com](https://cennoapp.com)
 
-Control your Mac with hand spells through the webcam. Runs on your Mac. Nothing leaves it.
+Control your computer with hand gestures. Runs on macOS and Windows. Nothing leaves it.
+
+Download the build for your machine from [cennoapp.com/download](https://cennoapp.com/download).
 
 ## Install (macOS, Apple Silicon)
 

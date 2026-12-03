@@ -41,7 +41,7 @@ DEFAULT_SETTINGS = {"enabled": True, "preview": True, "mouse": True,
                     "preview_corner": "top_right",
                     "preview_size": "medium", "preview_pos": None,
                     "dictation": "auto", "dictation_shortcut": "",
-                    "display_mode": "current"}
+                    "display_mode": "current", "lowlight": True}
 DICTATION_MODES = (("auto", "Automatic (Wispr Flow if running, else Apple)"),
                    ("wispr", "Wispr Flow"), ("apple", "Apple Dictation"),
                    ("custom", "Other app (custom shortcut)..."))
@@ -194,6 +194,14 @@ class Tracker(threading.Thread):
         self.camera_requested = False
         self.dark = False                  # set from the main thread (tick_ui)
         self.reduce_motion = False
+        # Low light: the scene is measured every frame, and a dim room gets
+        # a fixed-up frame plus a more forgiving detector.
+        self.dim = False
+        self._confirm = 0                 # detections in a row
+        self._exposure_on = False         # slow shutter requested from camera
+        self._luma_before = None          # scene brightness before that change
+        self._exposure_skip = 0           # frames to ignore while it settles
+        self._dark_streak = 0
 
     # --- helpers ---
     def set_paused(self, paused):
@@ -223,16 +231,56 @@ class Tracker(threading.Thread):
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, core.FRAME_HEIGHT)
         return cap
 
+    def _make_hands(self, mp_hands, policy):
+        """The detector.  In a dim room it is built with lower thresholds."""
+        return mp_hands.Hands(static_image_mode=False, max_num_hands=1,
+                              model_complexity=core.MODEL_COMPLEXITY,
+                              min_detection_confidence=policy.detection_confidence,
+                              min_tracking_confidence=policy.tracking_confidence)
+
+    def _switch_exposure(self, cap, dim, scene):
+        """Ask the camera for a slower shutter while the room is dim, and
+        give it back when the light comes back on."""
+        import lowlight
+        if dim:
+            self._luma_before = scene
+            self._exposure_skip = 3       # let the camera settle first
+            self._dark_streak = 0
+            if lowlight.camera_try_exposure(cap):
+                self._exposure_on = True
+                print("low light: slower shutter requested")
+        else:
+            self._exposure_on = False
+            self._luma_before = None
+            lowlight.camera_restore_exposure(cap)
+
+    def _watch_exposure(self, cap, scene):
+        """A camera can ignore the exposure change, or misread it and make
+        the frame darker.  If the room got darker, give the shutter back."""
+        import lowlight
+        if not self._exposure_on or scene is None:
+            return
+        if self._exposure_skip > 0:
+            self._exposure_skip -= 1
+            return
+        if self._luma_before and scene < self._luma_before * 0.8:
+            self._dark_streak += 1
+        else:
+            self._dark_streak = 0
+        if self._dark_streak >= 3:
+            print("WARN: the slower shutter made the frame darker; reverting")
+            lowlight.camera_restore_exposure(cap)
+            self._exposure_on = False
+
     def _loop(self):
         import cv2
         import mediapipe as mp
+        import lowlight
 
         mp_hands = mp.solutions.hands
         drawing = mp.solutions.drawing_utils
-        hands = mp_hands.Hands(static_image_mode=False, max_num_hands=1,
-                               model_complexity=core.MODEL_COMPLEXITY,
-                               min_detection_confidence=0.6,
-                               min_tracking_confidence=0.5)
+        policy = lowlight.DimPolicy(enabled=self.settings.get("lowlight", True))
+        hands = self._make_hands(mp_hands, policy)
         cap = None
         frames, fps_t0 = 0, time.monotonic()
         try:
@@ -278,12 +326,37 @@ class Tracker(threading.Thread):
                 now = time.monotonic()
                 frame = cv2.flip(frame, 1)
                 h, w = frame.shape[:2]
-                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+                # How bright is the room?  If it is dim, the frame is fixed
+                # up before the detector sees it, the detector is rebuilt
+                # with lower thresholds and the camera is asked for a
+                # slower shutter.
+                scene = None
+                if policy.enabled:
+                    scene = lowlight.luma(frame)
+                    dim = policy.update(scene)
+                    if dim != self.dim:
+                        self.dim = dim
+                        print(f"low light: {'on' if dim else 'off'} "
+                              f"(scene {scene:.0f})")
+                        hands.close()
+                        hands = self._make_hands(mp_hands, policy)
+                        self.engine.lost_grace = policy.grace_seconds
+                        self._switch_exposure(cap, dim, scene)
+                    self._watch_exposure(cap, scene)
+
+                # The frame the model actually looks at (same frame the
+                # preview shows, so the skeleton lines up).
+                shown = lowlight.prepare(frame, policy) if policy.enabled else frame
+                rgb = cv2.cvtColor(shown, cv2.COLOR_BGR2RGB)
                 rgb.flags.writeable = False
                 res = hands.process(rgb)
 
+                # In a dim room the detector fires on noise now and then, so
+                # a detection has to repeat before it is believed.
+                self._confirm = self._confirm + 1 if res.multi_hand_landmarks else 0
                 pts = None
-                if res.multi_hand_landmarks:
+                if res.multi_hand_landmarks and self._confirm >= policy.confirm_frames:
                     hl = res.multi_hand_landmarks[0]
                     pts = [(p.x * w, p.y * h) for p in hl.landmark]
                     events = self.engine.update(pts, w, h, now)
@@ -320,7 +393,7 @@ class Tracker(threading.Thread):
                     self.fps, frames, fps_t0 = frames / (now - fps_t0), 0, now
 
                 if self.settings["preview"]:
-                    jpg = self._make_preview(cv2, drawing, mp_hands, frame, hl, now)
+                    jpg = self._make_preview(cv2, drawing, mp_hands, shown, hl, now)
                     with self.lock:
                         self.preview_frame = jpg
         finally:
@@ -377,13 +450,16 @@ class Tracker(threading.Thread):
         x0 = y0 = theme.SPACE[3] * s2
         pose = self.engine.pose
         if self.engine.paused:
-            pill(x0, y0, "PAUSED", col("paper-raised"), col("ink"), col("line-strong"))
+            wd = pill(x0, y0, "PAUSED", col("paper-raised"), col("ink"), col("line-strong"))
         elif pose == "none":
-            pill(x0, y0, "NO HAND", col("paper-raised"), col("ember-ink"), col("line-strong"))
+            wd = pill(x0, y0, "NO HAND", col("paper-raised"), col("ember-ink"), col("line-strong"))
         else:
             wd = pill(x0, y0, "TRACKING", col("trace"), col("on-trace"))
             pill(x0 + wd + gap, y0, POSE_LABELS.get(pose, pose).upper(),
                  col("paper-raised"), col("ink"), col("line-strong"))
+        if self.dim:
+            # The frame on screen is the fixed-up one the detector sees.
+            pill(x0 + wd + gap, y0, "LOW LIGHT", col("ember"), col("on-ember"))
 
         age = now - self.last_action_time
         if age < core.ACTION_FLASH_SECONDS:
@@ -574,6 +650,7 @@ class CennoApp(rumps.App):
             self.preview_menu.add(item)
             self.size_items[key] = item
         self.mouse_item = rumps.MenuItem("Mouse control (point + pinch)", callback=self.toggle_mouse)
+        self.lowlight_item = rumps.MenuItem("Low-light boost", callback=self.toggle_lowlight)
         self.displays_menu = None
         self.display_items = {}
         if self.tracker.displays_count > 1:
@@ -629,7 +706,8 @@ class CennoApp(rumps.App):
 
     def _build_menu(self):
         menu = [self.status_item, self.ax_item, None, self.enabled_item,
-                self.pause_item, self.preview_menu, self.mouse_item]
+                self.pause_item, self.preview_menu, self.mouse_item,
+                self.lowlight_item]
         if self.displays_menu is not None:
             menu.append(self.displays_menu)
         menu += [self.dictation_menu, None, self.spells_menu, self.perms_menu,
@@ -672,6 +750,7 @@ class CennoApp(rumps.App):
         for key, item in self.size_items.items():
             item.state = int(self.settings["preview_size"] == key)
         self.mouse_item.state = int(self.settings["mouse"])
+        self.lowlight_item.state = int(self.settings.get("lowlight", True))
         self.login_item.state = int(login_item_enabled())
 
     def _set_icon(self, paused):
@@ -910,6 +989,15 @@ class CennoApp(rumps.App):
             self.tracker.dispatcher.submit("pointer_end", None)
         save_settings(self.settings)
         self._sync_checks()
+
+    def toggle_lowlight(self, _):
+        """Fix up the frame when the room is dim, so the detector can still
+        find the hand.  The camera loop picks the change up on the next
+        frame."""
+        self.settings["lowlight"] = not self.settings.get("lowlight", True)
+        save_settings(self.settings)
+        self._sync_checks()
+        print(f"low light boost {'on' if self.settings['lowlight'] else 'off'}")
 
     def toggle_login(self, _):
         set_login_item(not login_item_enabled())

@@ -396,6 +396,10 @@ class GestureEngine:
 
     def __init__(self):
         self.paused = False
+        # How long a dropout is forgiven.  A dim room loses the hand for
+        # longer than a bright one, so the camera loop raises this when it
+        # sees that the scene is dark.
+        self.lost_grace = HAND_LOST_GRACE_SECONDS
         self.last_fire = -1e9
         self.overview_until = 0.0
         self.last_open_time = -1e9
@@ -477,10 +481,10 @@ class GestureEngine:
 
     def no_hand(self, now):
         ev = []
-        if self.pose != "none" and HAND_LOST_GRACE_SECONDS > 0:
+        if self.pose != "none" and self.lost_grace > 0:
             if self.lost_since is None:
                 self.lost_since = now
-            if now - self.lost_since < HAND_LOST_GRACE_SECONDS:
+            if now - self.lost_since < self.lost_grace:
                 return ev                    # brief dropout: keep state
         if self.pose == "open":
             self.last_open_time = now
